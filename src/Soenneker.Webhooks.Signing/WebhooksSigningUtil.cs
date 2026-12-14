@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
 using Soenneker.Enums.JsonOptions;
-using Soenneker.Extensions.Arrays.Bytes;
 using Soenneker.Extensions.String;
 using Soenneker.Utils.Json;
 using Soenneker.Webhooks.Signing.Abstract;
@@ -22,11 +21,21 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
             throw new ArgumentOutOfRangeException(nameof(length), length,
                 $"Secret length must be between {WebhooksSigningConstants.MinimumSecretLength} and {WebhooksSigningConstants.MaximumSecretLength} bytes.");
 
-        byte[] secret = RandomNumberGenerator.GetBytes(length);
+        Span<byte> secret = stackalloc byte[length];
 
         try
         {
-            return WebhooksSigningConstants.SecretPrefix + secret.ToBase64String();
+            RandomNumberGenerator.Fill(secret);
+            Span<char> text = stackalloc char[WebhooksSigningConstants.SecretPrefix.Length + Base64.GetMaxEncodedToUtf8Length(length)];
+            try
+            {
+                Encode(WebhooksSigningConstants.SecretPrefix, secret, text);
+                return new string(text);
+            }
+            finally
+            {
+                text.Clear();
+            }
         }
         finally
         {
@@ -39,21 +48,15 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
         if (secret is null || !secret.StartsWith(WebhooksSigningConstants.SecretPrefix, StringComparison.Ordinal))
             return false;
 
-        byte[]? key = null;
-
+        Span<byte> key = stackalloc byte[WebhooksSigningConstants.MaximumSecretLength];
         try
         {
-            key = Convert.FromBase64String(secret[WebhooksSigningConstants.SecretPrefix.Length..]);
-            return key.Length is >= WebhooksSigningConstants.MinimumSecretLength and <= WebhooksSigningConstants.MaximumSecretLength;
-        }
-        catch (FormatException)
-        {
-            return false;
+            return Convert.TryFromBase64Chars(secret.AsSpan(WebhooksSigningConstants.SecretPrefix.Length), key, out int length) &&
+                   length >= WebhooksSigningConstants.MinimumSecretLength;
         }
         finally
         {
-            if (key is not null)
-                CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(key);
         }
     }
 
@@ -65,16 +68,7 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
     public string Sign(string webhookId, long timestamp, string payload, string secret)
     {
         ArgumentNullException.ThrowIfNull(payload);
-        byte[] payloadBytes = payload.ToBytes();
-
-        try
-        {
-            return SignCore(webhookId, timestamp, payloadBytes, secret);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(payloadBytes);
-        }
+        return SignCore(webhookId, timestamp, default, secret, payload);
     }
 
     public string Sign(string webhookId, long timestamp, ReadOnlyMemory<byte> payload, string secret)
@@ -91,31 +85,14 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
     {
         ArgumentNullException.ThrowIfNull(payload);
         ArgumentNullException.ThrowIfNull(secrets);
-        byte[] payloadBytes = payload.ToBytes();
-
-        try
-        {
-            return Sign(webhookId, timestamp, payloadBytes, secrets);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(payloadBytes);
-        }
+        return SignCore(webhookId, timestamp, default, null, payload, secrets);
     }
 
     public string Sign(string webhookId, long timestamp, ReadOnlyMemory<byte> payload, IEnumerable<string> secrets)
     {
         ArgumentNullException.ThrowIfNull(secrets);
 
-        var signatures = new List<string>(2);
-
-        foreach (string secret in secrets)
-            signatures.Add(SignCore(webhookId, timestamp, payload.Span, secret));
-
-        if (signatures.Count == 0)
-            throw new ArgumentException("At least one signing secret is required.", nameof(secrets));
-
-        return string.Join(' ', signatures);
+        return SignCore(webhookId, timestamp, payload.Span, null, null, secrets);
     }
 
     public WebhookSigningHeaders CreateHeaders(string webhookId, DateTimeOffset timestamp, string payload, IEnumerable<string> secrets)
@@ -157,75 +134,111 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
         return new SignedWebhook(serializedPayload, headers);
     }
 
-    private static string SignCore(string webhookId, long timestamp, ReadOnlySpan<byte> payload, string secret)
+    private static string SignCore(string webhookId, long timestamp, ReadOnlySpan<byte> payload, string? secret,
+        string? text = null, IEnumerable<string>? secrets = null)
     {
+        using IEnumerator<string>? keys = secrets?.GetEnumerator();
+        if (keys is not null && !keys.MoveNext())
+            throw new ArgumentException("At least one signing secret is required.", nameof(secrets));
+
         ValidateWebhookId(webhookId);
-        byte[] key = DecodeSecret(secret);
-
         Span<byte> timestampBytes = stackalloc byte[20];
-
         if (!Utf8Formatter.TryFormat(timestamp, timestampBytes, out int timestampLength))
             throw new InvalidOperationException("The webhook timestamp could not be formatted.");
 
-        int prefixLength = Encoding.UTF8.GetByteCount(webhookId) + 1 + timestampLength + 1;
+        int payloadLength = text is null ? payload.Length : Encoding.UTF8.GetByteCount(text);
+        int size = checked(Encoding.UTF8.GetByteCount(webhookId) + timestampLength + 2 + payloadLength);
         byte[]? rented = null;
-        Span<byte> signedContent = prefixLength + payload.Length <= WebhooksSigningConstants.StackAllocationThreshold
-            ? stackalloc byte[prefixLength + payload.Length]
-            : (rented = ArrayPool<byte>.Shared.Rent(prefixLength + payload.Length)).AsSpan(0, prefixLength + payload.Length);
+        Span<byte> content = size <= WebhooksSigningConstants.StackAllocationThreshold
+            ? stackalloc byte[size]
+            : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
 
         try
         {
-            int written = Encoding.UTF8.GetBytes(webhookId, signedContent);
-            signedContent[written++] = (byte) '.';
-            timestampBytes[..timestampLength].CopyTo(signedContent[written..]);
+            int written = Encoding.UTF8.GetBytes(webhookId, content);
+            content[written++] = (byte) '.';
+            timestampBytes[..timestampLength].CopyTo(content[written..]);
             written += timestampLength;
-            signedContent[written++] = (byte) '.';
-            payload.CopyTo(signedContent[written..]);
+            content[written++] = (byte) '.';
+            if (text is null)
+                payload.CopyTo(content[written..]);
+            else
+                Encoding.UTF8.GetBytes(text, content[written..]);
 
-            Span<byte> hash = stackalloc byte[WebhooksSigningConstants.SignatureLength];
-            HMACSHA256.HashData(key, signedContent, hash);
+            // A rotation normally needs two signatures. Reuse the exact same signed bytes for every key.
+            int length = WebhooksSigningConstants.SignaturePrefix.Length + Base64.GetMaxEncodedToUtf8Length(WebhooksSigningConstants.SignatureLength);
+            Span<char> signatures = stackalloc char[length * 2 + 1];
+            WriteSignature(content, keys is null ? secret : keys.Current, signatures[..length]);
+            if (keys is null || !keys.MoveNext())
+                return new string(signatures[..length]);
 
-            return WebhooksSigningConstants.SignaturePrefix + hash.ToBase64String();
+            signatures[length] = ' ';
+            WriteSignature(content, keys.Current, signatures[(length + 1)..]);
+            if (!keys.MoveNext())
+                return new string(signatures);
+
+            var builder = new StringBuilder(signatures.Length + length + 1);
+            builder.Append(signatures);
+            do
+            {
+                WriteSignature(content, keys.Current, signatures[..length]);
+                builder.Append(' ').Append(signatures[..length]);
+            } while (keys.MoveNext());
+
+            return builder.ToString();
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(key);
-            CryptographicOperations.ZeroMemory(signedContent);
-
+            CryptographicOperations.ZeroMemory(content);
             if (rented is not null)
                 ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
-    private static byte[] DecodeSecret(string secret)
+    private static void WriteSignature(ReadOnlySpan<byte> content, string? secret, Span<char> destination)
     {
-        if (secret.IsNullOrWhiteSpace())
+        if (string.IsNullOrWhiteSpace(secret))
             throw new ArgumentException("A signing secret is required.", nameof(secret));
 
-        ReadOnlySpan<char> encoded = secret.AsSpan();
-
+        ReadOnlySpan<char> encoded = secret;
         if (encoded.StartsWith(WebhooksSigningConstants.SecretPrefix, StringComparison.Ordinal))
             encoded = encoded[WebhooksSigningConstants.SecretPrefix.Length..];
 
-        if (encoded.IsEmpty)
-            throw new ArgumentException("A signing secret is required.", nameof(secret));
-
-        int paddingLength = (4 - encoded.Length % 4) % 4;
-        string padded = paddingLength == 0 ? encoded.ToString() : string.Concat(encoded, new string('=', paddingLength));
-
+        int length = checked((encoded.Length + 3) & ~3);
+        char[]? rentedText = null;
+        byte[]? rentedKey = null;
+        Span<char> padded = length <= 128 ? stackalloc char[length] : (rentedText = ArrayPool<char>.Shared.Rent(length)).AsSpan(0, length);
+        int capacity = Base64.GetMaxDecodedFromUtf8Length(length);
+        Span<byte> key = capacity <= 128 ? stackalloc byte[capacity] : (rentedKey = ArrayPool<byte>.Shared.Rent(capacity)).AsSpan(0, capacity);
         try
         {
-            byte[] decoded = padded.ToBytesFromBase64();
-
-            if (decoded.IsEmpty())
+            encoded.CopyTo(padded);
+            padded[encoded.Length..].Fill('=');
+            if (!Convert.TryFromBase64Chars(padded, key, out int written))
+                throw new ArgumentException("The signing secret must be base64 encoded, optionally prefixed with 'whsec_'.", nameof(secret), new FormatException());
+            if (written == 0)
                 throw new ArgumentException("A signing secret is required.", nameof(secret));
 
-            return decoded;
+            Span<byte> hash = stackalloc byte[WebhooksSigningConstants.SignatureLength];
+            HMACSHA256.HashData(key[..written], content, hash);
+            Encode(WebhooksSigningConstants.SignaturePrefix, hash, destination);
         }
-        catch (FormatException exception)
+        finally
         {
-            throw new ArgumentException("The signing secret must be base64 encoded, optionally prefixed with 'whsec_'.", nameof(secret), exception);
+            padded.Clear();
+            CryptographicOperations.ZeroMemory(key);
+            if (rentedText is not null)
+                ArrayPool<char>.Shared.Return(rentedText);
+            if (rentedKey is not null)
+                ArrayPool<byte>.Shared.Return(rentedKey);
         }
+    }
+
+    private static void Encode(string prefix, ReadOnlySpan<byte> value, Span<char> destination)
+    {
+        prefix.AsSpan().CopyTo(destination);
+        if (!Convert.TryToBase64Chars(value, destination[prefix.Length..], out _))
+            throw new InvalidOperationException("Insufficient space for Base64 encoding.");
     }
 
     private static void ValidateWebhookId(string webhookId)
