@@ -138,8 +138,11 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
         string? text = null, IEnumerable<string>? secrets = null)
     {
         string[]? rotation = secrets as string[];
-        using IEnumerator<string>? keys = rotation is null ? secrets?.GetEnumerator() : null;
-        if (rotation is { Length: 0 } || (keys is not null && !keys.MoveNext()))
+        // Derived lists can override enumeration order.
+        List<string>? list = secrets?.GetType() == typeof(List<string>) ? (List<string>)secrets : null;
+        int count = rotation?.Length ?? list?.Count ?? -1;
+        using IEnumerator<string>? keys = count < 0 ? secrets?.GetEnumerator() : null;
+        if (count == 0 || (keys is not null && !keys.MoveNext()))
             throw new ArgumentException("At least one signing secret is required.", nameof(secrets));
 
         ValidateWebhookId(webhookId);
@@ -168,19 +171,22 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
 
             // A rotation normally needs two signatures. Reuse the exact same signed bytes for every key.
             int length = WebhooksSigningConstants.SignaturePrefix.Length + Base64.GetMaxEncodedToUtf8Length(WebhooksSigningConstants.SignatureLength);
-            if (rotation is not null)
+            if (count > 0)
             {
-                int total = checked(rotation.Length * (length + 1) - 1);
+                int total = checked(count * (length + 1) - 1);
                 char[]? rentedSignatures = null;
                 Span<char> output = total <= 256 ? stackalloc char[total] : (rentedSignatures = ArrayPool<char>.Shared.Rent(total)).AsSpan(0, total);
                 try
                 {
-                    for (int i = 0; i < rotation.Length; i++)
+                    List<string>.Enumerator iterator = list?.GetEnumerator() ?? default;
+                    for (int i = 0; i < count; i++)
                     {
                         int start = i * (length + 1);
                         if (start != 0)
                             output[start - 1] = ' ';
-                        WriteSignature(content, rotation[i], output.Slice(start, length));
+                        if (rotation is null && !iterator.MoveNext())
+                            throw new InvalidOperationException("The signing key list changed during enumeration.");
+                        WriteSignature(content, rotation is null ? iterator.Current : rotation[i], output.Slice(start, length));
                     }
                     return new string(output);
                 }

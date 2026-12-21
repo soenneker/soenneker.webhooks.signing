@@ -20,7 +20,7 @@ public sealed class WebhooksSigningUtilTests : HostedUnitTest
     }
 
     [Test]
-    public async ValueTask Sign_preserves_key_order_across_array_and_iterator_paths()
+    public async ValueTask Sign_preserves_key_order_across_array_list_and_iterator_paths()
     {
         string[] secrets = new string[7];
         string[] signatures = new string[secrets.Length];
@@ -31,6 +31,7 @@ public sealed class WebhooksSigningUtilTests : HostedUnitTest
             signatures[i] = _util.Sign("fixture", 123L, "payload", key);
         }
 
+        await Assert.That(_util.Sign("fixture", 123L, "payload", System.Linq.Enumerable.Select(secrets, static key => key))).IsEqualTo(string.Join(' ', signatures));
         string expected = string.Join(' ', signatures);
         await Assert.That(_util.Sign("fixture", 123L, "payload", secrets)).IsEqualTo(expected);
         await Assert.That(_util.Sign("fixture", 123L, "payload", new List<string>(secrets))).IsEqualTo(expected);
