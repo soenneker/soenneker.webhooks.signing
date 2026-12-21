@@ -20,6 +20,23 @@ public sealed class WebhooksSigningUtilTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask Sign_preserves_key_order_across_array_and_iterator_paths()
+    {
+        string[] secrets = new string[7];
+        string[] signatures = new string[secrets.Length];
+        for (int i = 0; i < secrets.Length; i++)
+        {
+            string key = _util.GenerateSecret();
+            secrets[i] = i % 2 == 0 ? key : key.TrimEnd('=');
+            signatures[i] = _util.Sign("fixture", 123L, "payload", key);
+        }
+
+        string expected = string.Join(' ', signatures);
+        await Assert.That(_util.Sign("fixture", 123L, "payload", secrets)).IsEqualTo(expected);
+        await Assert.That(_util.Sign("fixture", 123L, "payload", new List<string>(secrets))).IsEqualTo(expected);
+    }
+
+    [Test]
     public async ValueTask Default(CancellationToken cancellationToken)
     {
         await Assert.That(_util).IsNotNull();

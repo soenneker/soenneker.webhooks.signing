@@ -137,8 +137,9 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
     private static string SignCore(string webhookId, long timestamp, ReadOnlySpan<byte> payload, string? secret,
         string? text = null, IEnumerable<string>? secrets = null)
     {
-        using IEnumerator<string>? keys = secrets?.GetEnumerator();
-        if (keys is not null && !keys.MoveNext())
+        string[]? rotation = secrets as string[];
+        using IEnumerator<string>? keys = rotation is null ? secrets?.GetEnumerator() : null;
+        if (rotation is { Length: 0 } || (keys is not null && !keys.MoveNext()))
             throw new ArgumentException("At least one signing secret is required.", nameof(secrets));
 
         ValidateWebhookId(webhookId);
@@ -167,6 +168,32 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
 
             // A rotation normally needs two signatures. Reuse the exact same signed bytes for every key.
             int length = WebhooksSigningConstants.SignaturePrefix.Length + Base64.GetMaxEncodedToUtf8Length(WebhooksSigningConstants.SignatureLength);
+            if (rotation is not null)
+            {
+                int total = checked(rotation.Length * (length + 1) - 1);
+                char[]? rentedSignatures = null;
+                Span<char> output = total <= 256 ? stackalloc char[total] : (rentedSignatures = ArrayPool<char>.Shared.Rent(total)).AsSpan(0, total);
+                try
+                {
+                    for (int i = 0; i < rotation.Length; i++)
+                    {
+                        int start = i * (length + 1);
+                        if (start != 0)
+                            output[start - 1] = ' ';
+                        WriteSignature(content, rotation[i], output.Slice(start, length));
+                    }
+                    return new string(output);
+                }
+                finally
+                {
+                    if (rentedSignatures is not null)
+                    {
+                        output.Clear();
+                        ArrayPool<char>.Shared.Return(rentedSignatures);
+                    }
+                }
+            }
+
             Span<char> signatures = stackalloc char[length * 2 + 1];
             WriteSignature(content, keys is null ? secret : keys.Current, signatures[..length]);
             if (keys is null || !keys.MoveNext())
@@ -207,14 +234,17 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
         int length = checked((encoded.Length + 3) & ~3);
         char[]? rentedText = null;
         byte[]? rentedKey = null;
-        Span<char> padded = length <= 128 ? stackalloc char[length] : (rentedText = ArrayPool<char>.Shared.Rent(length)).AsSpan(0, length);
+        Span<char> padded = length == encoded.Length ? default : length <= 128 ? stackalloc char[length] : (rentedText = ArrayPool<char>.Shared.Rent(length)).AsSpan(0, length);
         int capacity = Base64.GetMaxDecodedFromUtf8Length(length);
         Span<byte> key = capacity <= 128 ? stackalloc byte[capacity] : (rentedKey = ArrayPool<byte>.Shared.Rent(capacity)).AsSpan(0, capacity);
         try
         {
-            encoded.CopyTo(padded);
-            padded[encoded.Length..].Fill('=');
-            if (!Convert.TryFromBase64Chars(padded, key, out int written))
+            if (!padded.IsEmpty)
+            {
+                encoded.CopyTo(padded);
+                padded[encoded.Length..].Fill('=');
+            }
+            if (!Convert.TryFromBase64Chars(padded.IsEmpty ? encoded : padded, key, out int written))
                 throw new ArgumentException("The signing secret must be base64 encoded, optionally prefixed with 'whsec_'.", nameof(secret), new FormatException());
             if (written == 0)
                 throw new ArgumentException("A signing secret is required.", nameof(secret));
