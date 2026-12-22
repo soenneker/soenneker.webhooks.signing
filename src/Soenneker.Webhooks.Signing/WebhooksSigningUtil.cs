@@ -8,6 +8,7 @@ using System.Text;
 using Soenneker.Enums.JsonOptions;
 using Soenneker.Extensions.String;
 using Soenneker.Utils.Json;
+using Soenneker.Utils.PooledStringBuilders;
 using Soenneker.Webhooks.Signing.Abstract;
 
 namespace Soenneker.Webhooks.Signing;
@@ -210,15 +211,31 @@ public sealed class WebhooksSigningUtil : IWebhooksSigningUtil
             if (!keys.MoveNext())
                 return new string(signatures);
 
-            var builder = new StringBuilder(signatures.Length + length + 1);
-            builder.Append(signatures);
-            do
+            var builder = new PooledStringBuilder(stackalloc char[256]);
+            try
             {
-                WriteSignature(content, keys.Current, signatures[..length]);
-                builder.Append(' ').Append(signatures[..length]);
-            } while (keys.MoveNext());
+                builder.Append(signatures);
+                do
+                {
+                    // Clear each rented buffer before returning it, including on growth.
+                    if (builder.Capacity - builder.Length <= length)
+                    {
+                        var larger = new PooledStringBuilder(checked(builder.Length + length + 1));
+                        larger.Append(builder.AsSpan());
+                        builder.Dispose(clear: true);
+                        builder = larger;
+                    }
 
-            return builder.ToString();
+                    builder.Append(' ');
+                    WriteSignature(content, keys.Current, builder.AppendSpan(length));
+                } while (keys.MoveNext());
+
+                return builder.ToString();
+            }
+            finally
+            {
+                builder.Dispose(clear: true);
+            }
         }
         finally
         {
